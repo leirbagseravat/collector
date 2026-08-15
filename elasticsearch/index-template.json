@@ -1,0 +1,21 @@
+{
+  "index_patterns": ["logs-*"],
+  "priority": 500,
+  "template": {
+    "settings": {
+      "number_of_shards": 1,
+      "number_of_replicas": 0
+    },
+    "mappings": {
+      "properties": {
+        "@timestamp": { "type": "date" },
+        "message":    { "type": "text" },
+        "service":    { "properties": { "name": { "type": "keyword" } } },
+        "log":        { "properties": { "level": { "type": "keyword" } } },
+        "trace":      { "properties": { "id": { "type": "keyword" } } },
+        "span":       { "properties": { "id": { "type": "keyword" } } },
+        "deployment": { "properties": { "environment": { "type": "keyword" } } }
+      }
+    }
+  }
+}

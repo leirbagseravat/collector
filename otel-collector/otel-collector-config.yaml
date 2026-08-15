@@ -1,0 +1,119 @@
+receivers:
+  # Receives OTLP logs from the Go and Python services.
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+  # Tails PostgreSQL jsonlog files from the shared volume.
+  filelog/postgres:
+    include:
+      - /var/log/postgresql/*.json
+    start_at: beginning
+    # Poll frequently so slow-query lines show up quickly in the demo.
+    poll_interval: 500ms
+    operators:
+      # Parse each line of Postgres jsonlog into structured attributes.
+      - type: json_parser
+        parse_from: body
+        # Postgres jsonlog timestamp looks like "2026-07-16 12:34:56.789 UTC".
+        timestamp:
+          parse_from: attributes.timestamp
+          layout: '%Y-%m-%d %H:%M:%S.%L %Z'
+        severity:
+          parse_from: attributes.error_severity
+          mapping:
+            debug:
+              - DEBUG1
+              - DEBUG2
+              - DEBUG3
+              - DEBUG4
+              - DEBUG5
+            info:
+              - INFO
+              - LOG
+              - NOTICE
+            warn: WARNING
+            error:
+              - ERROR
+              - FATAL
+              - PANIC
+      # Promote the human-readable statement/message to the log body.
+      - type: move
+        from: attributes.message
+        to: body
+
+processors:
+  # Guards the collector against OOM; must be first in every pipeline.
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 25
+
+  # Normalize severity to lowercase canonical text (debug/info/warn/error)
+  # from the numeric severity so log.level is consistent across all three
+  # sources — otelslog (Go) sets only the number, Python/Postgres use
+  # uppercase text. This makes the Grafana severity filter reliable.
+  transform/severity:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - set(log.severity_text, "error") where log.severity_number >= 17
+          - set(log.severity_text, "warn") where log.severity_number >= 13 and log.severity_number <= 16
+          - set(log.severity_text, "info") where log.severity_number >= 9 and log.severity_number <= 12
+          - set(log.severity_text, "debug") where log.severity_number >= 1 and log.severity_number <= 8
+          - set(log.severity_text, "info") where log.severity_number == 0
+
+  # Tag every record with the deployment environment.
+  resource/env:
+    attributes:
+      - key: deployment.environment
+        value: demo
+        action: insert
+
+  # Postgres logs have no service.name of their own; add one.
+  resource/postgres:
+    attributes:
+      - key: service.name
+        value: postgres
+        action: insert
+
+  batch:
+    timeout: 1s
+    send_batch_size: 512
+
+exporters:
+  # Native Elasticsearch exporter in ECS mapping mode. Writes to the
+  # logs-generic-default data stream (logs-{dataset}-{namespace} routing).
+  elasticsearch:
+    endpoints:
+      - http://elasticsearch:9200
+    logs_index: logs-otel-default
+    mapping:
+      mode: ecs
+    retry:
+      enabled: true
+      max_retries: 5
+    sending_queue:
+      enabled: true
+
+  # Basic stdout visibility for troubleshooting the pipeline.
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    logs/apps:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/severity, resource/env, batch]
+      exporters: [elasticsearch, debug]
+    logs/postgres:
+      receivers: [filelog/postgres]
+      processors: [memory_limiter, transform/severity, resource/postgres, resource/env, batch]
+      exporters: [elasticsearch, debug]
+  telemetry:
+    logs:
+      level: info

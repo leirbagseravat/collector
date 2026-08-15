@@ -1,0 +1,19 @@
+apiVersion: 1
+
+datasources:
+  - name: Elasticsearch
+    type: elasticsearch
+    uid: elasticsearch
+    access: proxy
+    url: http://elasticsearch:9200
+    isDefault: true
+    # Matches the collector's logs-otel-default index.
+    database: "logs-*"
+    jsonData:
+      index: "logs-*"
+      timeField: "@timestamp"
+      # ES 8.x major version.
+      esVersion: "8.0.0"
+      logMessageField: "message"
+      logLevelField: "log.level"
+    editable: true

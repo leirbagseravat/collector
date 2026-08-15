@@ -1,0 +1,15 @@
+# Compiled Go binary (built inside the Docker image, not committed)
+go-service/go-service
+
+# IDE
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS
+.DS_Store

@@ -1,0 +1,152 @@
+name: logs-collector-demo
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: demo
+    command:
+      - "postgres"
+      - "-c"
+      - "logging_collector=on"
+      - "-c"
+      - "log_destination=jsonlog"
+      - "-c"
+      - "log_directory=/var/log/postgresql"
+      - "-c"
+      # jsonlog replaces the .log suffix with .json -> postgresql.json only.
+      - "log_filename=postgresql.log"
+      - "-c"
+      - "log_min_duration_statement=500"
+      - "-c"
+      - "log_statement=none"
+      - "-c"
+      - "log_rotation_size=0"
+      - "-c"
+      - "log_rotation_age=0"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - pg-logs:/var/log/postgresql
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    # No host port mapping — services reach Postgres over the compose network.
+    # (Add `ports: ["5432:5432"]` if you want host access and the port is free.)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo -d demo"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.17.3
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+      bootstrap.memory_lock: "true"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    ports:
+      - "9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # One-shot: installs the logs-* index template (keyword mappings for
+  # service.name, log.level, trace.id, span.id) before any logs are indexed.
+  es-init:
+    image: curlimages/curl:8.11.1
+    volumes:
+      - ./elasticsearch/index-template.json:/index-template.json:ro
+    command:
+      - "-sS"
+      - "-X"
+      - "PUT"
+      - "http://elasticsearch:9200/_index_template/logs-otel"
+      - "-H"
+      - "Content-Type: application/json"
+      - "--data-binary"
+      - "@/index-template.json"
+      - "--fail-with-body"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.127.0
+    # Runs as root so it can read Postgres log files (owned by uid 999)
+    # on the shared pg-logs volume. Fine for a local demo.
+    user: "0"
+    command: ["--config=/etc/otel/config.yaml"]
+    volumes:
+      - ./otel-collector/otel-collector-config.yaml:/etc/otel/config.yaml:ro
+      - pg-logs:/var/log/postgresql:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+      es-init:
+        condition: service_completed_successfully
+
+  grafana:
+    image: grafana/grafana:11.6.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_USERS_DEFAULT_THEME: dark
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+
+  go-service:
+    build: ./go-service
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      DATABASE_URL: postgres://demo:demo@postgres:5432/demo?sslmode=disable
+      HTTP_ADDR: ":8080"
+    ports:
+      # Host 8081 -> container 8080 (host 8080 is often taken by other apps).
+      - "8081:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+    # Give the batch processor a chance to flush on SIGTERM.
+    stop_grace_period: 15s
+
+  python-service:
+    build: ./python-service
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      DATABASE_URL: postgres://demo:demo@postgres:5432/demo
+      HTTP_PORT: "8000"
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+    stop_grace_period: 15s
+
+volumes:
+  pg-data:
+  pg-logs:
+  es-data:
+  grafana-data:
